@@ -1,4 +1,4 @@
-module splash-top
+module github.com/minhnhat97kg/splash-top
 
 go 1.24.0
 

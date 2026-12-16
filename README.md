@@ -16,7 +16,6 @@ or from any machine on your Tailscale network (it works fine in Termux on a phon
 - **Session** – requests, failures, prefix-cache hit rate, idle time, context window.
 - **Recent requests** – prompt / reused (cached) / output tokens, tok/s and TTFT per request,
   coloured by latency.
-- **Log tab** (`Tab`) – the calls captured by the `splash-log` proxy: client, path, prompt, reasoning and answer.
 
 The layout adapts to the terminal: a full card grid on large screens, a compact list on small ones
 (phones, split panes, 80×24).
@@ -28,32 +27,33 @@ The layout adapts to the terminal: a full card grid on large screens, a compact 
 | `/status`, `/metrics` | HTTP polling of the splash server (default port `8000`) |
 | `macmon pipe` | power, GPU, CPU, temps, disk – streamed locally or over SSH |
 | `~/Library/Logs/splash.log` | request start/finish lines (`tail -F`) |
-| `~/Library/Logs/splash-requests.jsonl` | full request/response log from `splash-log` |
 
 ## Install
 
 ```sh
+go install github.com/minhnhat97kg/splash-top@latest
 brew install macmon      # on the Mac that runs splash
-make install             # builds and installs to ~/.local/bin/splash-top
 ```
+
+Or from a checkout: `make install` (builds and installs to `~/.local/bin/splash-top`).
 
 Cross-compile for a phone / Linux box: `GOOS=linux GOARCH=arm64 go build -o splash-top .`
 
 ## Usage
 
 ```sh
-splash-top                                   # on the Mac: localhost + local macmon/logs
-splash-top --host nhat-mac-mini --ssh nhath@nhat-mac-mini   # remotely, over SSH
-splash-top --ssh none                        # HTTP stats only
+splash-top                       # on the Mac: localhost + local macmon/logs
+splash-top --host my-mac         # remotely: HTTP to my-mac, macmon/logs over `ssh my-mac`
+splash-top --host my-mac --ssh user@10.0.0.5   # different SSH target
+splash-top --host my-mac --ssh none            # HTTP stats only
 ```
 
 | Flag | Default | |
 | --- | --- | --- |
-| `--host` | Mac mini (Tailscale) | splash server host |
+| `--host` | `localhost` | splash server host |
 | `--port` | `8000` | splash server port |
-| `--ssh` | local on macOS, `macmini` elsewhere | SSH target for `macmon` and logs; `none` to skip |
+| `--ssh` | local for `localhost`, else `--host` | SSH target for `macmon` and logs (uses `~/.ssh/config`); `none` to skip |
 | `--log` | `~/Library/Logs/splash.log` | server log path |
-| `--reqlog` | `~/Library/Logs/splash-requests.jsonl` | request log written by `splash-log` |
 | `--interval` | `1` | refresh interval, seconds |
 | `--key` | `$SPLASH_API_KEY`, else `~/.config/splash/api-key` | API key for `/status` |
 
@@ -61,11 +61,10 @@ splash-top --ssh none                        # HTTP stats only
 
 | Key | Action |
 | --- | --- |
-| `Tab` | switch dashboard / request log |
 | `Space` | freeze the display |
 | `r` | redraw |
-| `j` / `k`, `u` / `d`, `g` / `G` | scroll the log |
-| `R` | toggle full reasoning text |
 | `q`, `Esc`, `Ctrl-C` | quit |
 
-`splash-top.py` is the original curses version, kept for reference.
+## License
+
+MIT – see [LICENSE](LICENSE).

@@ -13,7 +13,6 @@ import (
 	"os/exec"
 	"os/signal"
 	"regexp"
-	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -167,79 +166,6 @@ type Store struct {
 	disk      []float64
 	mem       []float64
 	gpuTemp   []float64
-	calls     []*Call
-}
-
-// Call is one request from the splash-log proxy (~/Library/Logs/splash-requests.jsonl).
-type Call struct {
-	Time, IP, User, Path, Prompt, Reasoning, Answer string
-	Status, Msgs                                    int
-	Ms, In, Out                                     int64
-}
-
-// textOf flattens a message content: a string or a list of typed parts.
-func textOf(raw json.RawMessage) string {
-	var s string
-	if json.Unmarshal(raw, &s) == nil {
-		return s
-	}
-	var parts []struct{ Type, Text string }
-	json.Unmarshal(raw, &parts)
-	var b []string
-	for _, p := range parts {
-		if p.Text != "" {
-			b = append(b, p.Text)
-		} else {
-			b = append(b, "["+p.Type+"]")
-		}
-	}
-	return strings.Join(b, "\n")
-}
-
-func (s *Store) onCall(line string) {
-	var e struct {
-		Time, IP, User, Path, Answer, Reasoning string
-		Status                                  int
-		Ms                                      int64
-		Request                                 struct {
-			Messages []struct {
-				Role    string
-				Content json.RawMessage
-			}
-		}
-		Response struct {
-			Usage struct {
-				PromptTokens     int64 `json:"prompt_tokens"`
-				CompletionTokens int64 `json:"completion_tokens"`
-				InputTokens      int64 `json:"input_tokens"`
-				OutputTokens     int64 `json:"output_tokens"`
-			}
-		}
-	}
-	if err := json.Unmarshal([]byte(line), &e); err != nil {
-		var te *json.UnmarshalTypeError
-		if !errors.As(err, &te) { // a string request/response is fine, broken JSON is not
-			return
-		}
-	}
-	c := &Call{IP: e.IP, User: e.User, Path: e.Path, Status: e.Status, Ms: e.Ms, Answer: e.Answer, Reasoning: e.Reasoning,
-		Msgs: len(e.Request.Messages), In: e.Response.Usage.PromptTokens + e.Response.Usage.InputTokens,
-		Out: e.Response.Usage.CompletionTokens + e.Response.Usage.OutputTokens, Time: e.Time}
-	if t, err := time.Parse(time.RFC3339, e.Time); err == nil {
-		c.Time = t.Local().Format("01-02 15:04:05")
-	}
-	for i := len(e.Request.Messages) - 1; i >= 0; i-- {
-		if e.Request.Messages[i].Role == "user" {
-			c.Prompt = textOf(e.Request.Messages[i].Content)
-			break
-		}
-	}
-	s.mu.Lock()
-	s.calls = append(s.calls, c)
-	if len(s.calls) > 500 {
-		s.calls = s.calls[len(s.calls)-500:]
-	}
-	s.mu.Unlock()
 }
 
 func NewStore() *Store {
@@ -557,16 +483,13 @@ type Cell struct {
 }
 
 type UI struct {
-	out        *os.File
-	color256   bool
-	w, h       int
-	cells      []Cell
-	prev       []Cell
-	prevW      int
-	prevH      int
-	tab        int  // 0 dashboard, 1 request log
-	scroll     int  // request log: lines up from the newest
-	fullReason bool // request log: show whole reasoning, not 3 lines
+	out      *os.File
+	color256 bool
+	w, h     int
+	cells    []Cell
+	prev     []Cell
+	prevW    int
+	prevH    int
 }
 
 func newUI(out *os.File) *UI {
@@ -1062,11 +985,7 @@ func recentReqs(reqs []*Req, n int) []*Req {
 
 func (u *UI) render(st *Store, frozen bool) {
 	st.mu.RLock()
-	if u.tab == 1 {
-		u.buildLog(st)
-	} else {
-		u.build(st, frozen)
-	}
+	u.build(st, frozen)
 	st.mu.RUnlock()
 	u.flush()
 }
@@ -1912,7 +1831,7 @@ func (u *UI) build(st *Store, frozen bool) {
 		}
 	}
 
-	footer := "tab log  ·  space freeze  ·  r redraw  ·  q quit"
+	footer := "space freeze  ·  r redraw  ·  q quit"
 	if w < 39 {
 		footer = "space  r  q"
 	}
@@ -1924,174 +1843,6 @@ func (u *UI) build(st *Store, frozen bool) {
 		fstart = (w - fl) / 2
 	}
 	u.put(h-1, fstart, footer, FAINT, 0)
-}
-
-// wrapWords breaks text at spaces to fit width, hard-breaking longer words.
-func wrapWords(text string, width int) []string {
-	var out []string
-	text = strings.ReplaceAll(strings.ReplaceAll(text, "\r", ""), "\t", "    ")
-	for _, para := range strings.Split(strings.TrimRight(text, "\n"), "\n") {
-		var line []rune
-		for i, word := range strings.Split(para, " ") {
-			wr := []rune(word)
-			for len(wr) > width {
-				if len(line) > 0 {
-					out = append(out, string(line))
-					line = line[:0]
-				}
-				out = append(out, string(wr[:width]))
-				wr = wr[width:]
-			}
-			if i > 0 && len(line)+1+len(wr) > width {
-				out = append(out, string(line))
-				line = line[:0]
-			} else if i > 0 {
-				line = append(line, ' ')
-			}
-			line = append(line, wr...)
-		}
-		out = append(out, string(line))
-	}
-	return out
-}
-
-type seg struct {
-	s  string
-	st Style
-}
-
-// logRow is one screen row of the request log; boxed rows get the card's side borders.
-type logRow struct {
-	segs  []seg
-	boxed bool
-}
-
-// buildLog draws the request log tab: one card per call, newest at the bottom.
-func (u *UI) buildLog(st *Store) {
-	u.clearFrame()
-	w, h := u.w, u.h
-	B := Style{bold: true}
-	A := u.color(accentC)
-	BAD := u.color(badC)
-	DIM := u.grey(245)
-	FAINT := u.grey(240)
-	LINE := u.grey(238)
-	YOU := combine(Style{bold: true, reverse: true}, A)
-	AI := combine(Style{bold: true, reverse: true}, u.color(speedC))
-	tw := maxInt(10, w-10) // "│ " + 5-col label + " " + text + " │"
-
-	var rows []logRow
-	body := func(label string, lst Style, text string, tst Style, limit int) {
-		lines := wrapWords(text, tw)
-		more := 0
-		if limit > 0 && len(lines) > limit {
-			more, lines = len(lines)-limit, lines[:limit]
-		}
-		for i, l := range lines {
-			lb, ls := "     ", lst
-			if i == 0 {
-				lb = label
-			} else if lst.reverse {
-				ls = Style{}
-			}
-			rows = append(rows, logRow{[]seg{{lb, ls}, {" ", Style{}}, {l, tst}}, true})
-		}
-		if more > 0 {
-			rows = append(rows, logRow{[]seg{{"     ", Style{}}, {" ", Style{}},
-				{fmt.Sprintf("… +%d  ·  R to expand", more), FAINT}}, true})
-		}
-	}
-	ips := map[string]bool{}
-	today := time.Now().Format("01-02")
-	for _, c := range st.calls {
-		ips[c.IP] = true
-		when := c.Time
-		if strings.HasPrefix(when, today+" ") {
-			when = strings.TrimPrefix(when, today+" ")
-		}
-		ip := c.IP
-		if c.User != "" {
-			ip = "webui " + c.User
-		} else if ip == "" {
-			ip = "local"
-		}
-		sst := combine(B, A)
-		if c.Status >= 400 {
-			sst = combine(B, BAD)
-		}
-		meta := fmt.Sprintf(" · %.1fs", float64(c.Ms)/1000)
-		if c.In+c.Out > 0 {
-			meta += fmt.Sprintf(" · %s→%s tok", commaInt(c.In), commaInt(c.Out))
-		}
-		if c.Msgs > 1 {
-			meta += fmt.Sprintf(" · %d msgs", c.Msgs)
-		}
-		if c.Path != "/v1/chat/completions" {
-			meta += " · " + c.Path
-		}
-		left := []seg{{"╭─ ", LINE}, {when, B}, {"  " + ip + " ", DIM}}
-		right := []seg{{" " + strconv.Itoa(c.Status), sst}, {meta + " ", DIM}, {"─╮", LINE}}
-		used := 0
-		for _, s := range append(append([]seg{}, left...), right...) {
-			used += utf8.RuneCountInString(s.s)
-		}
-		top := append(left, seg{strings.Repeat("─", maxInt(1, w-used)), LINE})
-		rows = append(rows, logRow{append(top, right...), false})
-
-		body(" YOU ", YOU, c.Prompt, Style{}, 0)
-		if c.Reasoning != "" {
-			limit := 3
-			if u.fullReason {
-				limit = 0
-			}
-			body("  ┊  ", FAINT, c.Reasoning, FAINT, limit)
-		}
-		if c.Answer == "" {
-			body(" AI  ", AI, "(no answer recorded)", FAINT, 0)
-		} else {
-			body(" AI  ", AI, c.Answer, Style{}, 0)
-		}
-		rows = append(rows, logRow{[]seg{{"╰" + strings.Repeat("─", maxInt(0, w-2)) + "╯", LINE}}, false})
-	}
-
-	vh := h - 2
-	maxScroll := maxInt(0, len(rows)-vh)
-	u.scroll = maxInt(0, minInt(u.scroll, maxScroll))
-	start := maxInt(0, len(rows)-vh-u.scroll)
-	for i := 0; i < vh && start+i < len(rows); i++ {
-		y, r := 1+i, rows[start+i]
-		x := 0
-		if r.boxed {
-			u.put(y, 0, "│", LINE, 0)
-			u.put(y, w-1, "│", LINE, 0)
-			x = 2
-		}
-		right := w
-		if r.boxed {
-			right = w - 1
-		}
-		for _, s := range r.segs {
-			x = u.put(y, x, s.s, s.st, right)
-		}
-	}
-	if len(st.calls) == 0 {
-		u.put(2, 2, "No requests yet. splash-log writes ~/Library/Logs/splash-requests.jsonl", DIM, 0)
-	}
-
-	BAR := Style{fg: accentC, fgSet: true, reverse: true}
-	u.put(0, 0, strings.Repeat(" ", w), BAR, 0)
-	u.put(0, 0, " ◆ SPLASH  request log", combine(B, BAR), 0)
-	rs := fmt.Sprintf("%d requests · %d IPs ", len(st.calls), len(ips))
-	if u.scroll > 0 {
-		rs = fmt.Sprintf("↑ %d  ·  ", u.scroll) + rs
-	}
-	u.put(0, maxInt(24, w-utf8.RuneCountInString(rs)), rs, BAR, 0)
-
-	footer := "tab dashboard  ·  j/k scroll  ·  d/u page  ·  g/G top/end  ·  R reasoning  ·  q quit"
-	if w < utf8.RuneCountInString(footer)+2 {
-		footer = "tab  j k  d u  g G  R  q"
-	}
-	u.put(h-1, maxInt(1, (w-utf8.RuneCountInString(footer))/2), footer, FAINT, 0)
 }
 
 func minInt(a, b int) int {
@@ -2201,31 +1952,6 @@ func runUI(st *Store, interval time.Duration) error {
 			case 'r':
 				u.prev = nil
 				draw = true
-			case '\t':
-				u.tab ^= 1
-				u.prev = nil
-				draw = true
-			case 'k':
-				u.scroll++
-				draw = true
-			case 'j':
-				u.scroll--
-				draw = true
-			case 'u':
-				u.scroll += u.h / 2
-				draw = true
-			case 'd':
-				u.scroll -= u.h / 2
-				draw = true
-			case 'g':
-				u.scroll = 1 << 30
-				draw = true
-			case 'G':
-				u.scroll = 0
-				draw = true
-			case 'R':
-				u.fullReason = !u.fullReason
-				draw = true
 			}
 		case sig := <-sigCh:
 			if sig == syscall.SIGWINCH {
@@ -2247,16 +1973,10 @@ func runUI(st *Store, interval time.Duration) error {
 var baseURL, apiKey string
 
 func main() {
-	defaultHost, defaultSSH := "100.78.166.38", "macmini"
-	if runtime.GOOS == "darwin" {
-		// on the Mac itself, point at localhost and run macmon/tail locally
-		defaultHost, defaultSSH = "nhat-mac-mini", ""
-	}
-	host := flag.String("host", defaultHost, "splash server host")
+	host := flag.String("host", "localhost", "splash server host")
 	port := flag.Int("port", 8000, "splash server port")
-	sshFlag := flag.String("ssh", defaultSSH, "ssh target for macmon + log (default: macmini on Termux; local on the Mac; 'none' to skip)")
+	sshFlag := flag.String("ssh", "", "ssh target for macmon + log (default: run locally for localhost, else ssh to --host; 'none' to skip)")
 	logPath := flag.String("log", "~/Library/Logs/splash.log", "remote splash log path")
-	reqLog := flag.String("reqlog", "~/Library/Logs/splash-requests.jsonl", "request log written by splash-log")
 	intervalF := flag.Float64("interval", 1.0, "refresh interval in seconds")
 	showVersion := flag.Bool("version", false, "print version and exit")
 	keyFlag := flag.String("key", "", "API key (default: $SPLASH_API_KEY, else ~/.config/splash/api-key)")
@@ -2292,7 +2012,7 @@ func main() {
 		case *sshFlag != "":
 			ssh = *sshFlag
 		default:
-			ssh = fmt.Sprintf("nhath@%s", *host)
+			ssh = *host // user and keys come from ~/.ssh/config
 		}
 	}
 
@@ -2310,7 +2030,6 @@ func main() {
 		go st.stream(tracker, ssh, fmt.Sprintf("/opt/homebrew/bin/macmon pipe -i %d", int(*intervalF*1000)),
 			st.onMac, stop)
 		go st.stream(tracker, ssh, "tail -n 300 -F "+*logPath, st.onLog, stop)
-		go st.stream(tracker, ssh, "tail -n 200 -F "+*reqLog, st.onCall, stop)
 	}
 	if err := runUI(st, interval); err != nil {
 		if errors.Is(err, io.EOF) {
